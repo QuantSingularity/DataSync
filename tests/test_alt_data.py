@@ -1,5 +1,6 @@
 """Tests for the alternative data pipeline."""
 
+import httpx
 import pytest
 
 from normalize.src.models import AltDataType, NormalizedAltData
@@ -61,6 +62,53 @@ async def test_simple_sentiment_neutral():
 
     score = _simple_sentiment("The company reported quarterly results on Tuesday")
     assert score == 0.0
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Stock surges and rallies", 1.0),
+        ("Shares plunged; losses mount", -1.0),
+        ("Profit, growth!", 1.0),
+        ("Analysts downgraded it.", -1.0),
+    ],
+)
+def test_sentiment_handles_inflections_and_punctuation(text, expected):
+    from alt_data.src.main import _simple_sentiment
+
+    assert _simple_sentiment(text) == expected
+
+
+async def test_no_invented_data_outside_mock_mode(monkeypatch):
+    from alt_data.src import main
+
+    monkeypatch.setattr(main, "USE_MOCK", False)
+    monkeypatch.setattr(main, "NEWS_API_KEY", "")
+    assert await main.fetch_news_sentiment(["AAPL"]) == []
+    assert await main.fetch_social_volume(["AAPL"]) == []
+
+
+async def test_news_key_is_sent_in_a_header_not_the_url(monkeypatch, caplog):
+    from alt_data.src import main
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(401, json={"status": "error"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(main, "NEWS_API_KEY", "real-secret")
+    monkeypatch.setattr(
+        main.httpx,
+        "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(handler)),
+    )
+
+    assert await main.fetch_news_sentiment(["AAPL"]) == []
+    assert seen[0].headers["X-Api-Key"] == "real-secret"
+    assert "real-secret" not in str(seen[0].url)
+    assert "real-secret" not in caplog.text
 
 
 def test_alt_data_model_serialization():

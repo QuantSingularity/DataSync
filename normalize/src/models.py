@@ -7,12 +7,19 @@ All sources (Alpaca, Polygon, mock) emit the same schema.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 
 # Asset classes
@@ -40,7 +47,7 @@ class Timeframe(str, Enum):
     ONE_WEEK = "1w"
 
 
-# ── Canonical Tick ────────────────────────────────────────────────────────────
+# --- Canonical Tick ---
 
 
 class NormalizedTick(BaseModel):
@@ -83,6 +90,9 @@ class NormalizedTick(BaseModel):
         # canonical schema is a list of strings. Coerce every element to str.
         if v is None:
             return []
+        # Polygon quotes send a single code rather than a list.
+        if isinstance(v, (str, int)):
+            v = [v]
         return [str(x) for x in v]
 
     @field_validator("time", mode="before")
@@ -101,7 +111,7 @@ class NormalizedTick(BaseModel):
         return self.model_dump(mode="json")
 
 
-# ── Canonical OHLCV Bar ───────────────────────────────────────────────────────
+# --- Canonical OHLCV Bar ---
 
 
 class NormalizedBar(BaseModel):
@@ -137,7 +147,7 @@ class NormalizedBar(BaseModel):
         return v
 
 
-# ── Alt Data ─────────────────────────────────────────────────────────────────
+# --- Alt Data ---
 
 
 class AltDataType(str, Enum):
@@ -176,11 +186,19 @@ class NormalizedAltData(BaseModel):
         return v
 
 
-# ── Subscription ──────────────────────────────────────────────────────────────
+# --- Subscription ---
+
+
+# Symbols are forwarded to upstream feeds, where one malformed entry can make a
+# provider reject the whole subscribe request. Validate them at the edge.
+SYMBOL_PATTERNS = {
+    AssetClass.EQUITY: re.compile(r"[A-Z][A-Z0-9.\-]{0,9}"),
+    AssetClass.CRYPTO: re.compile(r"[A-Z0-9]{2,10}/[A-Z0-9]{3,5}"),
+}
 
 
 class SubscriptionRequest(BaseModel):
-    service_name: str
+    service_name: str = Field(min_length=1, max_length=64)
     symbol: str
     asset_class: AssetClass
 
@@ -190,6 +208,17 @@ class SubscriptionRequest(BaseModel):
     @classmethod
     def normalize_symbol(cls, v: str) -> str:
         return v.upper().strip()
+
+    @model_validator(mode="after")
+    def check_symbol(self) -> "SubscriptionRequest":
+        pattern = SYMBOL_PATTERNS.get(self.asset_class)
+        if pattern is None:
+            raise ValueError("option feeds are not supported yet")
+        if not pattern.fullmatch(self.symbol):
+            raise ValueError(
+                f"'{self.symbol}' is not a valid {self.asset_class} symbol"
+            )
+        return self
 
 
 class SubscriptionResponse(BaseModel):

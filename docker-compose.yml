@@ -1,6 +1,11 @@
-version: "3.9"
-
 # DataSync - Unified Market Data Layer
+#
+# Published ports listen on 127.0.0.1 only. Change the passwords and set API_KEY
+# in .env before setting BIND_ADDRESS to anything else.
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql://${POSTGRES_USER:-datasync}:${POSTGRES_PASSWORD:-datasync_secret}@timescaledb:5432/${POSTGRES_DB:-datasync}
+  REDIS_URL: redis://:${REDIS_PASSWORD:-datasync_redis}@redis:6379/0
 
 networks:
   datasync-net:
@@ -10,6 +15,8 @@ volumes:
   timescale_data:
   redis_data:
   kafka_data:
+  zookeeper_data:
+  zookeeper_log:
   prometheus_data:
 
 services:
@@ -25,11 +32,16 @@ services:
       - timescale_data:/var/lib/postgresql/data
       - ./infra/timescaledb/init.sql:/docker-entrypoint-initdb.d/init.sql
     ports:
-      - "5432:5432"
+      - "${BIND_ADDRESS:-127.0.0.1}:5432:5432"
     networks:
       - datasync-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U datasync"]
+      # Over TCP, so the temporary server used during init does not count.
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}",
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -38,11 +50,16 @@ services:
   redis:
     image: redis:7-alpine
     container_name: datasync-redis
-    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    command: >-
+      redis-server --appendonly yes --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --requirepass ${REDIS_PASSWORD:-datasync_redis}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-datasync_redis}
     volumes:
       - redis_data:/data
     ports:
-      - "6379:6379"
+      - "${BIND_ADDRESS:-127.0.0.1}:6379:6379"
     networks:
       - datasync-net
     healthcheck:
@@ -58,6 +75,12 @@ services:
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
       ZOOKEEPER_TICK_TIME: 2000
+    # Must persist along with kafka_data, or the broker refuses to start after
+    # "down" and "up" because its cluster id no longer matches.
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
+    restart: unless-stopped
     networks:
       - datasync-net
 
@@ -68,7 +91,7 @@ services:
     depends_on:
       - zookeeper
     ports:
-      - "9092:9092"
+      - "${BIND_ADDRESS:-127.0.0.1}:9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -93,6 +116,7 @@ services:
       interval: 15s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
 
   # Kafka topic initializer
   kafka-init:
@@ -120,7 +144,7 @@ services:
       - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
       - prometheus_data:/prometheus
     ports:
-      - "9090:9090"
+      - "${BIND_ADDRESS:-127.0.0.1}:9090:9090"
     networks:
       - datasync-net
 
@@ -131,8 +155,9 @@ services:
       dockerfile: api/Dockerfile
     container_name: datasync-api
     env_file: .env
+    environment: *app-environment
     ports:
-      - "8000:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:8000:8000"
     depends_on:
       timescaledb:
         condition: service_healthy
@@ -142,31 +167,39 @@ services:
       - datasync-net
     restart: unless-stopped
 
-  # Ingest service (WebSocket feeds from Alpaca + Polygon)
+  # Ingest service (WebSocket feeds from Alpaca or Polygon)
   ingest:
     build:
       context: .
       dockerfile: ingest/Dockerfile
     container_name: datasync-ingest
+    # Time to write out queued data on shutdown.
+    stop_grace_period: 30s
     env_file: .env
+    environment: *app-environment
     depends_on:
-      kafka:
-        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
       timescaledb:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     networks:
       - datasync-net
     restart: unless-stopped
 
-  # Alt-data pipeline (news, social, on-chain)
+  # Alt-data pipeline (news, social, market metrics)
   alt-data:
     build:
       context: .
       dockerfile: alt_data/Dockerfile
     container_name: datasync-alt-data
     env_file: .env
+    environment: *app-environment
     depends_on:
-      kafka:
+      kafka-init:
+        condition: service_completed_successfully
+      timescaledb:
         condition: service_healthy
     networks:
       - datasync-net

@@ -11,6 +11,8 @@ from typing import Callable, List
 
 import websockets
 
+from common.config import env_secret
+from ingest.src.streaming import HANDSHAKE_TIMEOUT_S, AuthError, ReconnectingClient
 from normalize.src.models import Timeframe
 from normalize.src.polygon_adapter import (
     polygon_agg_to_bar,
@@ -18,17 +20,18 @@ from normalize.src.polygon_adapter import (
     polygon_trade_to_tick,
 )
 
-logger = logging.getLogger("datasync.ingest.polygon")
-
-POLYGON_KEY = os.getenv("POLYGON_API_KEY", "")
+POLYGON_KEY = env_secret("POLYGON_API_KEY")
 POLYGON_STREAM_URL = os.getenv("POLYGON_STREAM_URL", "wss://socket.polygon.io/stocks")
 
 
-class PolygonStreamClient:
+class PolygonStreamClient(ReconnectingClient):
     """
     Polygon.io WebSocket client for equities.
-    Subscribes to trades (T), quotes (Q), and per-second aggregates (A).
+    Subscribes to trades (T), quotes (Q), and per-minute aggregates (AM).
     """
+
+    name = "Polygon"
+    logger = logging.getLogger("datasync.ingest.polygon")
 
     def __init__(
         self,
@@ -37,57 +40,71 @@ class PolygonStreamClient:
         on_bar: Callable,
         stop_event: asyncio.Event,
     ):
+        super().__init__(stop_event)
         self.symbols = symbols
         self.on_tick = on_tick
         self.on_bar = on_bar
-        self.stop_event = stop_event
 
     async def run(self) -> None:
         if not POLYGON_KEY:
-            logger.warning("Polygon API key not set - skipping live feed")
+            self.logger.warning("Polygon API key not set - skipping live feed")
             return
-
-        while not self.stop_event.is_set():
-            try:
-                await self._connect()
-            except Exception as e:
-                logger.error(f"Polygon stream error: {e}")
-                if not self.stop_event.is_set():
-                    logger.info("Reconnecting in 5s...")
-                    await asyncio.sleep(5)
+        if self.symbols:
+            await self._run_forever()
 
     async def _connect(self) -> None:
-        logger.info(f"Connecting to Polygon stream: {POLYGON_STREAM_URL}")
+        self.logger.info("Connecting to Polygon stream: %s", POLYGON_STREAM_URL)
         async with websockets.connect(POLYGON_STREAM_URL, ping_interval=20) as ws:
-            # Auth
             await ws.send(json.dumps({"action": "auth", "params": POLYGON_KEY}))
-            await ws.recv()  # connected msg
-            await ws.recv()  # auth status
+            await asyncio.wait_for(self._await_auth(ws), HANDSHAKE_TIMEOUT_S)
+            self._connected()
 
-            # Subscribe: T.* (trades), Q.* (quotes), A.* (second aggregates)
-            subs = []
-            for sym in self.symbols:
-                subs.extend([f"T.{sym}", f"Q.{sym}", f"AM.{sym}"])
-
-            await ws.send(json.dumps({"action": "subscribe", "params": ",".join(subs)}))
-            logger.info(f"Polygon subscribed to {len(self.symbols)} symbols")
+            subscriptions = ",".join(
+                f"{channel}.{symbol}"
+                for symbol in self.symbols
+                for channel in ("T", "Q", "AM")
+            )
+            await ws.send(json.dumps({"action": "subscribe", "params": subscriptions}))
+            self.logger.info("Polygon subscribed to %d symbols", len(self.symbols))
 
             async for raw in ws:
                 if self.stop_event.is_set():
                     break
-                try:
-                    messages = json.loads(raw)
-                    for msg in (messages if isinstance(messages, list) else [messages]):
-                        await self._handle(msg)
-                except Exception as e:
-                    logger.warning(f"Error handling Polygon message: {e}")
+                await self._dispatch(raw)
+
+    @staticmethod
+    async def _await_auth(ws) -> None:
+        while True:
+            for msg in _as_list(json.loads(await ws.recv())):
+                status = msg.get("status")
+                if status == "auth_success":
+                    return
+                if status == "auth_failed":
+                    raise AuthError(f"Polygon auth failed: {msg.get('message')}")
+
+    async def _dispatch(self, raw: str) -> None:
+        try:
+            messages = _as_list(json.loads(raw))
+        except ValueError as exc:
+            self.logger.warning("Ignoring malformed Polygon frame: %s", exc)
+            return
+        for msg in messages:
+            try:
+                await self._handle(msg)
+            except Exception as exc:
+                self.logger.warning("Error handling Polygon message: %s", exc)
 
     async def _handle(self, msg: dict) -> None:
-        ev = msg.get("ev", "")
-        if ev == "T":
+        event = msg.get("ev", "")
+        if event == "T":
             await self.on_tick(polygon_trade_to_tick(msg))
-        elif ev == "Q":
+        elif event == "Q":
             await self.on_tick(polygon_quote_to_tick(msg))
-        elif ev in ("A", "AM"):
-            tf = Timeframe.ONE_MIN if ev == "AM" else Timeframe.ONE_MIN
-            await self.on_bar(polygon_agg_to_bar(msg, tf))
+        elif event == "AM":
+            await self.on_bar(polygon_agg_to_bar(msg, Timeframe.ONE_MIN))
+        elif event == "status" and msg.get("status") == "error":
+            self.logger.error("Polygon error: %s", msg.get("message"))
+
+
+def _as_list(payload) -> list:
+    return payload if isinstance(payload, list) else [payload]

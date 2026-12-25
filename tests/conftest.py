@@ -10,18 +10,13 @@ Provides:
 
 import asyncio
 import json
-import os
-import sys
 from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
 import websockets
 
-# Make all datasync modules importable
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-
-# ── Mock Kafka ────────────────────────────────────────────────────────────────
+# --- Mock Kafka ---
 
 
 class MockKafkaProducer:
@@ -46,7 +41,7 @@ def mock_kafka():
     return producer
 
 
-# ── Mock Redis ────────────────────────────────────────────────────────────────
+# --- Mock Redis ---
 
 
 class MockRedis:
@@ -88,7 +83,7 @@ def mock_redis():
     return MockRedis()
 
 
-# ── Mock WebSocket server ─────────────────────────────────────────────────────
+# --- Mock WebSocket server ---
 
 MOCK_EQUITY_MESSAGES = [
     [{"T": "success", "msg": "connected"}],
@@ -232,7 +227,7 @@ async def mock_ws_server_polygon():
     await server.wait_closed()
 
 
-# ── API client ────────────────────────────────────────────────────────────────
+# --- API client ---
 
 
 @pytest_asyncio.fixture
@@ -301,6 +296,12 @@ async def api_client():
     async def fake_get_cached_subs(*a, **kw):
         return None
 
+    async def fake_invalidate_subs():
+        pass
+
+    async def fake_ping():
+        return True
+
     async def fake_cache_subs(*a, **kw):
         pass
 
@@ -327,10 +328,10 @@ async def api_client():
         }
 
     async def fake_delete_sub(sid):
-        pass
+        return sid != 404
 
-    async def fake_init_pool():
-        pass
+    async def fake_alt_data(*a, **kw):
+        return []
 
     async def fake_close_pool():
         pass
@@ -348,6 +349,9 @@ async def api_client():
         patch("api.src.main.list_subscriptions", fake_list_subs),
         patch("api.src.main.create_subscription", fake_create_sub),
         patch("api.src.main.delete_subscription", fake_delete_sub),
+        patch("api.src.main.invalidate_subscriptions", fake_invalidate_subs),
+        patch("api.src.main.query_alt_data", fake_alt_data),
+        patch("api.src.main.ping", fake_ping),
         patch(
             "api.src.main.get_pool",
             AsyncMock(

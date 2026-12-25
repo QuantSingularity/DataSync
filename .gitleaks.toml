@@ -1,0 +1,7 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "An empty key in .env.example followed by the next setting"
+regexTarget = "match"
+regexes = ['''NEWS_API_KEY=\s+NEWS_FETCH_INTERVAL_MINUTES''']

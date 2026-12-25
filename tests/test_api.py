@@ -138,5 +138,81 @@ async def test_invalid_subscription_asset_class(api_client):
 @pytest.mark.asyncio
 async def test_bars_limit_capped(api_client):
     r = await api_client.get("/bars/AAPL?limit=99999")
-    # FastAPI should clamp or reject over 5000
-    assert r.status_code in (200, 422)
+    assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["bars", "ticks", "price"])
+@pytest.mark.parametrize("symbol", ["BTC%2FUSD", "BTC/USD", "btc%2Fusd"])
+async def test_crypto_symbols_with_slash_are_routable(api_client, path, symbol):
+    r = await api_client.get(f"/{path}/{symbol}")
+    assert r.status_code == 200
+    assert r.json()["symbol"] == "BTC/USD"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "from=yesterday",
+        "to=not-a-date",
+        "limit=-1",
+        "limit=0",
+        "timeframe=2d",
+        "from=2026-02-01T00:00:00&to=2026-01-01T00:00:00",
+    ],
+)
+async def test_bad_bar_queries_are_rejected(api_client, query):
+    r = await api_client.get(f"/bars/AAPL?{query}")
+    assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_delete_unknown_subscription(api_client):
+    r = await api_client.delete("/subscriptions/404")
+    assert r.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "symbol, asset_class",
+    [
+        ("", "equity"),
+        ("BTC/USD", "equity"),
+        ("BTC", "crypto"),
+        ("A B", "equity"),
+        ("AAPL", "option"),
+    ],
+)
+async def test_subscription_symbol_validation(api_client, symbol, asset_class):
+    r = await api_client.post(
+        "/subscriptions",
+        json={"service_name": "s", "symbol": symbol, "asset_class": asset_class},
+    )
+    assert r.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_api_key_is_enforced_when_configured(api_client, monkeypatch):
+    monkeypatch.setattr("api.src.security.API_KEY", "s3cret")
+
+    assert (await api_client.get("/price/AAPL")).status_code == 401
+    wrong = await api_client.get("/price/AAPL", headers={"X-API-Key": "nope"})
+    assert wrong.status_code == 401
+    right = await api_client.get("/price/AAPL", headers={"X-API-Key": "s3cret"})
+    assert right.status_code == 200
+    # Probes and scrapers have no key.
+    assert (await api_client.get("/health")).status_code == 200
+    assert (await api_client.get("/metrics")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_no_cross_origin_access_by_default(api_client):
+    r = await api_client.get("/health", headers={"Origin": "https://example.com"})
+    assert "access-control-allow-origin" not in r.headers
+
+
+@pytest.mark.asyncio
+async def test_out_of_range_subscription_id(api_client):
+    r = await api_client.delete("/subscriptions/3000000000")
+    assert r.status_code == 422
