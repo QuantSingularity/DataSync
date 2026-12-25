@@ -1,32 +1,40 @@
 """
 DataSync - Alternative Data Pipeline
-Ingests: news sentiment (NewsAPI), social volume (mock), on-chain metrics (CoinGecko).
-All data normalized to NormalizedAltData and published to Kafka + TimescaleDB.
+Ingests: news sentiment (NewsAPI), social volume (mock), and crypto market
+metrics (CoinGecko, stored as the "onchain" data type).
+All data is normalized to NormalizedAltData, published to Kafka and stored in
+TimescaleDB. Mock data is only generated while USE_MOCK_FEEDS is true.
 """
 
 import asyncio
 import logging
 import os
+import random
+import re
 from datetime import datetime, timezone
-from typing import List
+from typing import Awaitable, Callable, List
 
 import httpx
+from prometheus_client import Counter, start_http_server
 
-from kafka_producer.src.producer import publish_alt_data
+from common.config import env_bool, env_list, env_secret
+from common.runtime import configure_logging, install_signal_handlers, sleep_or_stop
+from kafka_producer.src.producer import flush_and_stop, publish_alt_data
 from normalize.src.models import AltDataType, NormalizedAltData
-from store.src.timescale import write_alt_data
+from store.src.timescale import close_pool, write_alt_data
 
 logger = logging.getLogger("datasync.alt-data")
 
-NEWS_API_KEY = os.getenv("NEWS_API_KEY", "")
+USE_MOCK = env_bool("USE_MOCK_FEEDS", True)
+NEWS_API_KEY = env_secret("NEWS_API_KEY")
 NEWS_INTERVAL_MINS = int(os.getenv("NEWS_FETCH_INTERVAL_MINUTES", "15"))
 COINGECKO_BASE = os.getenv("COINGECKO_BASE_URL", "https://api.coingecko.com/api/v3")
 COINGECKO_INTERVAL = int(os.getenv("COINGECKO_FETCH_INTERVAL_MINUTES", "5"))
+SOCIAL_INTERVAL_S = 300
+METRICS_PORT = int(os.getenv("METRICS_PORT", "9101"))
 
-EQUITY_SYMBOLS = os.getenv("DEFAULT_EQUITY_SYMBOLS", "AAPL,MSFT,GOOGL,TSLA").split(",")
-CRYPTO_SYMBOLS = os.getenv("DEFAULT_CRYPTO_SYMBOLS", "BTC/USD,ETH/USD,SOL/USD").split(
-    ","
-)
+EQUITY_SYMBOLS = env_list("DEFAULT_EQUITY_SYMBOLS", "AAPL,MSFT,GOOGL,TSLA")
+CRYPTO_SYMBOLS = env_list("DEFAULT_CRYPTO_SYMBOLS", "BTC/USD,ETH/USD,SOL/USD")
 
 # CoinGecko coin IDs for the crypto symbols
 COINGECKO_COINS = {
@@ -35,46 +43,36 @@ COINGECKO_COINS = {
     "SOL/USD": "solana",
 }
 
-_stop = asyncio.Event()
+ITEMS = Counter("datasync_alt_items_total", "Alternative data items", ["data_type"])
+ERRORS = Counter("datasync_alt_errors_total", "Failed writes", ["sink"])
 
 
-# ── Simple sentiment scorer ───────────────────────────────────────────────────
+# --- Simple sentiment scorer ---
 
-POSITIVE_WORDS = {
-    "surge",
-    "gain",
-    "rise",
-    "soar",
-    "rally",
-    "beat",
-    "profit",
-    "growth",
-    "bullish",
-    "upgrade",
-    "record",
-    "strong",
-    "positive",
-}
-NEGATIVE_WORDS = {
-    "fall",
-    "drop",
-    "plunge",
-    "crash",
-    "loss",
-    "miss",
-    "weak",
-    "bearish",
-    "downgrade",
-    "cut",
-    "decline",
-    "negative",
-    "risk",
-}
+# Inflections are listed explicitly: crude suffix stripping would also match
+# unrelated words.
+POSITIVE_WORDS = frozenset("""
+    surge surges surged surging  gain gains gained gaining
+    rise rises rose risen rising  soar soars soared soaring
+    rally rallies rallied rallying  beat beats beating
+    profit profits profitable  growth grow grows grew growing
+    bullish  upgrade upgrades upgraded  record records
+    strong stronger strongest  positive
+""".split())
+
+NEGATIVE_WORDS = frozenset("""
+    fall falls fell fallen falling  drop drops dropped dropping
+    plunge plunges plunged plunging  crash crashes crashed crashing
+    loss losses lose loses lost  miss misses missed
+    weak weaker weakest weakness  bearish  downgrade downgrades downgraded
+    cut cuts cutting  decline declines declined declining
+    negative  risk risks
+""".split())
 
 
 def _simple_sentiment(text: str) -> float:
     """Score text sentiment from -1.0 to +1.0 using keyword matching."""
-    words = text.lower().split()
+    words = re.findall(r"[a-z]+", text.lower())
     pos = sum(1 for w in words if w in POSITIVE_WORDS)
     neg = sum(1 for w in words if w in NEGATIVE_WORDS)
     total = pos + neg
@@ -83,21 +81,21 @@ def _simple_sentiment(text: str) -> float:
     return round((pos - neg) / total, 4)
 
 
-# ── News sentiment ────────────────────────────────────────────────────────────
+# --- News sentiment ---
 
 
 async def fetch_news_sentiment(symbols: List[str]) -> List[NormalizedAltData]:
     """
     Fetch news for equity symbols from NewsAPI and score sentiment.
-    Falls back to mock data if NEWS_API_KEY is not set.
+    Without NEWS_API_KEY, returns mock data in mock mode and nothing otherwise.
     """
     results = []
 
     if not NEWS_API_KEY:
-        # Mock news data
+        if not USE_MOCK:
+            logger.warning("NEWS_API_KEY not set - skipping news sentiment")
+            return results
         for symbol in symbols:
-            import random
-
             score = round(random.uniform(-0.5, 0.8), 4)
             alt = NormalizedAltData(
                 time=datetime.now(timezone.utc),
@@ -119,12 +117,13 @@ async def fetch_news_sentiment(symbols: List[str]) -> List[NormalizedAltData]:
             try:
                 resp = await client.get(
                     "https://newsapi.org/v2/everything",
+                    # A header keeps the key out of URLs, logs and error text.
+                    headers={"X-Api-Key": NEWS_API_KEY},
                     params={
                         "q": symbol,
                         "language": "en",
                         "sortBy": "publishedAt",
                         "pageSize": 10,
-                        "apiKey": NEWS_API_KEY,
                     },
                 )
                 resp.raise_for_status()
@@ -136,7 +135,8 @@ async def fetch_news_sentiment(symbols: List[str]) -> List[NormalizedAltData]:
 
                 # Score all headlines and descriptions
                 texts = [
-                    f"{a.get('title', '')} {a.get('description', '')}" for a in articles
+                    f"{a.get('title') or ''} {a.get('description') or ''}"
+                    for a in articles
                 ]
                 scores = [_simple_sentiment(t) for t in texts]
                 avg_score = sum(scores) / len(scores) if scores else 0.0
@@ -163,15 +163,17 @@ async def fetch_news_sentiment(symbols: List[str]) -> List[NormalizedAltData]:
     return results
 
 
-# ── Social volume (mock) ──────────────────────────────────────────────────────
+# --- Social volume (mock) ---
 
 
 async def fetch_social_volume(symbols: List[str]) -> List[NormalizedAltData]:
     """
-    Mock social volume endpoint.
-    In production, replace with LunarCrush, Santiment, or Twitter API.
+    Mock social volume. Returns nothing outside mock mode, so that invented
+    numbers never sit alongside real data.
+    In production, replace with LunarCrush, Santiment, or the X API.
     """
-    import random
+    if not USE_MOCK:
+        return []
 
     results = []
     for symbol in symbols:
@@ -195,11 +197,11 @@ async def fetch_social_volume(symbols: List[str]) -> List[NormalizedAltData]:
     return results
 
 
-# ── On-chain metrics (CoinGecko free tier) ────────────────────────────────────
+# --- Crypto market metrics (CoinGecko free tier) ---
 
 
 async def fetch_onchain_metrics(symbols: List[str]) -> List[NormalizedAltData]:
-    """Fetch on-chain metrics from CoinGecko free API."""
+    """Fetch market cap, volume and supply figures from CoinGecko's free API."""
     results = []
     coin_ids = [COINGECKO_COINS[s] for s in symbols if s in COINGECKO_COINS]
 
@@ -264,71 +266,69 @@ async def fetch_onchain_metrics(symbols: List[str]) -> List[NormalizedAltData]:
     return results
 
 
-# ── Pipeline runner ───────────────────────────────────────────────────────────
+# --- Pipeline runner ---
 
 
 async def _process(items: List[NormalizedAltData]) -> None:
     for alt in items:
-        try:
-            await asyncio.gather(
-                publish_alt_data(alt),
-                write_alt_data(alt),
-            )
-        except Exception as e:
-            logger.error(f"Error persisting alt data [{alt.data_type}]: {e}")
+        ITEMS.labels(alt.data_type.value).inc()
+        # Independent sinks: a Kafka outage must not stop the database write.
+        results = await asyncio.gather(
+            publish_alt_data(alt), write_alt_data(alt), return_exceptions=True
+        )
+        for sink, result in zip(("kafka", "database"), results):
+            if isinstance(result, Exception):
+                ERRORS.labels(sink).inc()
+                logger.error(
+                    "%s write failed [%s]: %s", sink, alt.data_type.value, result
+                )
 
 
-async def run_news_pipeline() -> None:
-    while not _stop.is_set():
+async def _run_pipeline(
+    name: str,
+    fetch: Callable[[], Awaitable[List[NormalizedAltData]]],
+    interval_s: float,
+    stop: asyncio.Event,
+) -> None:
+    while not stop.is_set():
         try:
-            items = await fetch_news_sentiment(EQUITY_SYMBOLS)
+            items = await fetch()
             await _process(items)
-            logger.info(f"News pipeline: processed {len(items)} items")
+            logger.info("%s pipeline: processed %d items", name, len(items))
         except Exception as e:
-            logger.error(f"News pipeline error: {e}")
-        await asyncio.sleep(NEWS_INTERVAL_MINS * 60)
-
-
-async def run_social_pipeline() -> None:
-    while not _stop.is_set():
-        try:
-            items = await fetch_social_volume(EQUITY_SYMBOLS + CRYPTO_SYMBOLS)
-            await _process(items)
-            logger.info(f"Social pipeline: processed {len(items)} items")
-        except Exception as e:
-            logger.error(f"Social pipeline error: {e}")
-        await asyncio.sleep(300)  # every 5 minutes
-
-
-async def run_onchain_pipeline() -> None:
-    while not _stop.is_set():
-        try:
-            items = await fetch_onchain_metrics(CRYPTO_SYMBOLS)
-            await _process(items)
-            logger.info(f"On-chain pipeline: processed {len(items)} items")
-        except Exception as e:
-            logger.error(f"On-chain pipeline error: {e}")
-        await asyncio.sleep(COINGECKO_INTERVAL * 60)
+            logger.error("%s pipeline error: %s", name, e)
+        await sleep_or_stop(stop, interval_s)
 
 
 async def main() -> None:
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO"),
-        format="%(asctime)s %(levelname)s %(name)s - %(message)s",
-    )
+    configure_logging()
+    stop = asyncio.Event()
+    install_signal_handlers(stop)
     logger.info("DataSync Alt-Data Pipeline starting...")
+    start_http_server(METRICS_PORT)
+
     try:
         await asyncio.gather(
-            run_news_pipeline(),
-            run_social_pipeline(),
-            run_onchain_pipeline(),
+            _run_pipeline(
+                "News",
+                lambda: fetch_news_sentiment(EQUITY_SYMBOLS),
+                NEWS_INTERVAL_MINS * 60,
+                stop,
+            ),
+            _run_pipeline(
+                "Social",
+                lambda: fetch_social_volume(EQUITY_SYMBOLS + CRYPTO_SYMBOLS),
+                SOCIAL_INTERVAL_S,
+                stop,
+            ),
+            _run_pipeline(
+                "Market metrics",
+                lambda: fetch_onchain_metrics(CRYPTO_SYMBOLS),
+                COINGECKO_INTERVAL * 60,
+                stop,
+            ),
         )
-    except asyncio.CancelledError:
-        logger.info("Alt-data pipeline cancelled")
     finally:
-        from kafka_producer.src.producer import flush_and_stop
-        from store.src.timescale import close_pool
-
         await flush_and_stop()
         await close_pool()
 

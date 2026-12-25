@@ -1,25 +1,26 @@
 """
 DataSync - Historical Data Fetcher
-Pulls OHLCV bars from Alpaca REST API and stores them in TimescaleDB.
+Pulls OHLCV bars from Alpaca's REST API and stores them in TimescaleDB.
 """
 
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 
 import httpx
 
+from common.config import env_secret
 from normalize.src.alpaca_adapter import alpaca_bar_to_bar
-from normalize.src.models import AssetClass, Timeframe
+from normalize.src.models import AssetClass, NormalizedBar, Timeframe
 from store.src.timescale import write_bars_batch
 
 logger = logging.getLogger("datasync.ingest.historical")
 
-ALPACA_KEY = os.getenv("ALPACA_API_KEY", "")
-ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY", "")
-ALPACA_BASE = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
-DATA_BASE = "https://data.alpaca.markets"
+ALPACA_KEY = env_secret("ALPACA_API_KEY")
+ALPACA_SECRET = env_secret("ALPACA_SECRET_KEY")
+ALPACA_FEED = os.getenv("ALPACA_FEED", "iex")
+DATA_BASE = os.getenv("ALPACA_DATA_URL", "https://data.alpaca.markets")
 LOOKBACK_DAYS = int(os.getenv("HISTORICAL_LOOKBACK_DAYS", "365"))
 
 TIMEFRAME_MAP = {
@@ -27,8 +28,15 @@ TIMEFRAME_MAP = {
     Timeframe.FIVE_MIN: "5Min",
     Timeframe.FIFTEEN_MIN: "15Min",
     Timeframe.ONE_HOUR: "1Hour",
+    Timeframe.FOUR_HOUR: "4Hour",
     Timeframe.ONE_DAY: "1Day",
+    Timeframe.ONE_WEEK: "1Week",
 }
+
+
+class Backfill(NamedTuple):
+    written: int
+    failed: List[str]
 
 
 async def fetch_equity_bars(
@@ -36,66 +44,17 @@ async def fetch_equity_bars(
     timeframe: Timeframe = Timeframe.ONE_DAY,
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
-) -> int:
-    """
-    Fetch historical equity bars from Alpaca and write to TimescaleDB.
-    Returns total bars written.
-    """
-    if not ALPACA_KEY or not ALPACA_SECRET:
-        logger.warning("Alpaca keys not set - skipping historical fetch")
-        return 0
-
-    start = start or (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS))
-    end = end or datetime.now(timezone.utc)
-    tf = TIMEFRAME_MAP.get(timeframe, "1Day")
-
-    total = 0
-    headers = {"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        for symbol in symbols:
-            bars = []
-            cursor = None
-
-            while True:
-                params = {
-                    "symbols": symbol,
-                    "timeframe": tf,
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "limit": 1000,
-                    "feed": "iex",
-                }
-                if cursor:
-                    params["page_token"] = cursor
-
-                try:
-                    resp = await client.get(
-                        f"{DATA_BASE}/v2/stocks/bars",
-                        headers=headers,
-                        params=params,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    raw = data.get("bars", {}).get(symbol, [])
-                    cursor = data.get("next_page_token")
-
-                    for b in raw:
-                        b["S"] = symbol
-                        bars.append(alpaca_bar_to_bar(b, AssetClass.EQUITY, timeframe))
-
-                    if not cursor:
-                        break
-                except httpx.HTTPStatusError as e:
-                    logger.error(f"Alpaca API error for {symbol}: {e}")
-                    break
-
-            if bars:
-                written = await write_bars_batch(bars)
-                total += written
-                logger.info(f"Stored {written} {tf} bars for {symbol}")
-
-    return total
+) -> Backfill:
+    """Fetch historical equity bars."""
+    return await _backfill(
+        "/v2/stocks/bars",
+        AssetClass.EQUITY,
+        symbols,
+        timeframe,
+        start,
+        end,
+        {"feed": ALPACA_FEED},
+    )
 
 
 async def fetch_crypto_bars(
@@ -103,59 +62,85 @@ async def fetch_crypto_bars(
     timeframe: Timeframe = Timeframe.ONE_DAY,
     start: Optional[datetime] = None,
     end: Optional[datetime] = None,
-) -> int:
-    """Fetch historical crypto bars from Alpaca."""
+) -> Backfill:
+    """Fetch historical crypto bars."""
+    return await _backfill(
+        "/v1beta3/crypto/us/bars",
+        AssetClass.CRYPTO,
+        symbols,
+        timeframe,
+        start,
+        end,
+        {},
+    )
+
+
+async def _backfill(
+    path: str,
+    asset_class: AssetClass,
+    symbols: List[str],
+    timeframe: Timeframe,
+    start: Optional[datetime],
+    end: Optional[datetime],
+    extra_params: dict,
+) -> Backfill:
     if not ALPACA_KEY or not ALPACA_SECRET:
-        return 0
+        logger.warning("Alpaca keys not set - skipping historical fetch")
+        return Backfill(0, [])
 
     start = start or (datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS))
     end = end or datetime.now(timezone.utc)
-    tf = TIMEFRAME_MAP.get(timeframe, "1Day")
-
-    total = 0
+    params = {
+        "timeframe": TIMEFRAME_MAP[timeframe],
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "limit": 1000,
+        **extra_params,
+    }
     headers = {"APCA-API-KEY-ID": ALPACA_KEY, "APCA-API-SECRET-KEY": ALPACA_SECRET}
 
-    async with httpx.AsyncClient(timeout=60) as client:
+    total, failed = 0, []
+    async with httpx.AsyncClient(
+        base_url=DATA_BASE, headers=headers, timeout=60
+    ) as client:
         for symbol in symbols:
-            bars = []
-            symbol.replace("/", "")
-            cursor = None
+            # A failure for one symbol must not stop the others.
+            try:
+                bars = await _fetch_symbol(
+                    client, path, symbol, asset_class, timeframe, params
+                )
+                total += await write_bars_batch(bars)
+                logger.info("Stored %d bars for %s", len(bars), symbol)
+            except Exception as exc:
+                logger.error("Historical fetch failed for %s: %s", symbol, exc)
+                failed.append(symbol)
+    return Backfill(total, failed)
 
-            while True:
-                params = {
-                    "symbols": symbol,
-                    "timeframe": tf,
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "limit": 1000,
-                }
-                if cursor:
-                    params["page_token"] = cursor
 
-                try:
-                    resp = await client.get(
-                        f"{DATA_BASE}/v1beta3/crypto/us/bars",
-                        headers=headers,
-                        params=params,
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    raw = data.get("bars", {}).get(symbol, [])
-                    cursor = data.get("next_page_token")
+async def _fetch_symbol(
+    client: httpx.AsyncClient,
+    path: str,
+    symbol: str,
+    asset_class: AssetClass,
+    timeframe: Timeframe,
+    params: dict,
+) -> List[NormalizedBar]:
+    """All pages of bars for one symbol."""
+    bars: List[NormalizedBar] = []
+    page_token = None
+    while True:
+        query = {**params, "symbols": symbol}
+        if page_token:
+            query["page_token"] = page_token
 
-                    for b in raw:
-                        b["S"] = symbol
-                        bars.append(alpaca_bar_to_bar(b, AssetClass.CRYPTO, timeframe))
+        response = await client.get(path, params=query)
+        response.raise_for_status()
+        data = response.json()
 
-                    if not cursor:
-                        break
-                except Exception as e:
-                    logger.error(f"Alpaca crypto API error for {symbol}: {e}")
-                    break
+        # "bars" is null when a symbol has no data in the range.
+        for raw in (data.get("bars") or {}).get(symbol, []):
+            bars.append(alpaca_bar_to_bar({**raw, "S": symbol}, asset_class, timeframe))
 
-            if bars:
-                written = await write_bars_batch(bars)
-                total += written
-                logger.info(f"Stored {written} {tf} crypto bars for {symbol}")
-
-    return total
+        page_token = data.get("next_page_token")
+        if not page_token:
+            return bars

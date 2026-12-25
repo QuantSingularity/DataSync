@@ -13,7 +13,7 @@ import pytest
 
 from normalize.src.models import AssetClass, NormalizedBar, NormalizedTick
 
-# ── Mock feed tests ───────────────────────────────────────────────────────────
+# --- Mock feed tests ---
 
 
 @pytest.mark.asyncio
@@ -91,7 +91,7 @@ async def test_mock_bar_feed_emits_bars():
     assert bar.volume is not None
 
 
-# ── Real WebSocket server tests ───────────────────────────────────────────────
+# --- Real WebSocket server tests ---
 
 
 @pytest.mark.asyncio

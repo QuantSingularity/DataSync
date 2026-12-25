@@ -1,7 +1,7 @@
 """
 DataSync - Alpaca WebSocket Client
 Connects to Alpaca's live data streams for equities and crypto.
-Falls back gracefully when API keys are not set.
+Does nothing when API keys are not set.
 """
 
 import asyncio
@@ -12,6 +12,8 @@ from typing import Callable, List
 
 import websockets
 
+from common.config import env_secret
+from ingest.src.streaming import HANDSHAKE_TIMEOUT_S, AuthError, ReconnectingClient
 from normalize.src.alpaca_adapter import (
     alpaca_bar_to_bar,
     alpaca_quote_to_tick,
@@ -19,10 +21,9 @@ from normalize.src.alpaca_adapter import (
 )
 from normalize.src.models import AssetClass, Timeframe
 
-logger = logging.getLogger("datasync.ingest.alpaca")
-
-ALPACA_KEY = os.getenv("ALPACA_API_KEY", "")
-ALPACA_SECRET = os.getenv("ALPACA_SECRET_KEY", "")
+ALPACA_KEY = env_secret("ALPACA_API_KEY")
+ALPACA_SECRET = env_secret("ALPACA_SECRET_KEY")
+ALPACA_FEED = os.getenv("ALPACA_FEED", "iex")
 EQUITY_STREAM_URL = os.getenv(
     "ALPACA_STREAM_URL", "wss://stream.data.alpaca.markets/v2"
 )
@@ -31,12 +32,15 @@ CRYPTO_STREAM_URL = os.getenv(
 )
 
 
-class AlpacaStreamClient:
+class AlpacaStreamClient(ReconnectingClient):
     """
     Alpaca market data WebSocket client.
     Subscribes to trades, quotes, and bars for a list of symbols.
-    All incoming messages are normalized and forwarded to the on_tick/on_bar callbacks.
+    Messages are normalized and forwarded to the on_tick/on_bar callbacks.
     """
+
+    name = "Alpaca"
+    logger = logging.getLogger("datasync.ingest.alpaca")
 
     def __init__(
         self,
@@ -46,57 +50,36 @@ class AlpacaStreamClient:
         on_bar: Callable,
         stop_event: asyncio.Event,
     ):
+        super().__init__(stop_event)
         self.symbols = symbols
         self.asset_class = asset_class
         self.on_tick = on_tick
         self.on_bar = on_bar
-        self.stop_event = stop_event
-
-        if asset_class == AssetClass.CRYPTO:
-            feed = "iex"
-            self.stream_url = f"{CRYPTO_STREAM_URL}"
-        else:
-            feed = "iex"
-            self.stream_url = f"{EQUITY_STREAM_URL}/{feed}"
+        self.stream_url = (
+            CRYPTO_STREAM_URL
+            if asset_class == AssetClass.CRYPTO
+            else f"{EQUITY_STREAM_URL}/{ALPACA_FEED}"
+        )
 
     async def run(self) -> None:
         if not ALPACA_KEY or not ALPACA_SECRET:
-            logger.warning("Alpaca API keys not set - skipping live feed")
+            self.logger.warning("Alpaca API keys not set - skipping live feed")
             return
-
-        while not self.stop_event.is_set():
-            try:
-                await self._connect()
-            except Exception as e:
-                logger.error(f"Alpaca stream error: {e}")
-                if not self.stop_event.is_set():
-                    logger.info("Reconnecting in 5s...")
-                    await asyncio.sleep(5)
+        if self.symbols:
+            await self._run_forever()
 
     async def _connect(self) -> None:
-        logger.info(f"Connecting to Alpaca stream: {self.stream_url}")
+        self.logger.info("Connecting to Alpaca stream: %s", self.stream_url)
         async with websockets.connect(self.stream_url, ping_interval=20) as ws:
-            # Auth
             await ws.send(
                 json.dumps(
-                    {
-                        "action": "auth",
-                        "key": ALPACA_KEY,
-                        "secret": ALPACA_SECRET,
-                    }
+                    {"action": "auth", "key": ALPACA_KEY, "secret": ALPACA_SECRET}
                 )
             )
+            await asyncio.wait_for(self._await_auth(ws), HANDSHAKE_TIMEOUT_S)
+            self.logger.info("Alpaca authenticated")
+            self._connected()
 
-            auth_resp = json.loads(await ws.recv())
-            if not any(
-                m.get("T") == "success"
-                for m in (auth_resp if isinstance(auth_resp, list) else [auth_resp])
-            ):
-                raise ConnectionError(f"Alpaca auth failed: {auth_resp}")
-
-            logger.info("Alpaca authenticated")
-
-            # Subscribe
             await ws.send(
                 json.dumps(
                     {
@@ -108,27 +91,55 @@ class AlpacaStreamClient:
                 )
             )
 
-            # Message loop
             async for raw in ws:
                 if self.stop_event.is_set():
                     break
-                try:
-                    messages = json.loads(raw)
-                    if not isinstance(messages, list):
-                        messages = [messages]
-                    for msg in messages:
-                        await self._handle(msg)
-                except Exception as e:
-                    logger.warning(f"Error handling Alpaca message: {e}")
+                await self._dispatch(raw)
+
+    @staticmethod
+    async def _await_auth(ws) -> None:
+        """
+        Wait for the explicit "authenticated" reply.
+
+        Alpaca greets every connection with a "success / connected" message, so
+        a success message alone says nothing about the credentials.
+        """
+        while True:
+            for msg in _as_list(json.loads(await ws.recv())):
+                if msg.get("T") == "error":
+                    raise AuthError(
+                        f"Alpaca auth failed: {msg.get('code')} {msg.get('msg')}"
+                    )
+                if msg.get("T") == "success" and msg.get("msg") == "authenticated":
+                    return
+
+    async def _dispatch(self, raw: str) -> None:
+        try:
+            messages = _as_list(json.loads(raw))
+        except ValueError as exc:
+            self.logger.warning("Ignoring malformed Alpaca frame: %s", exc)
+            return
+        # One bad message must not discard the rest of its frame.
+        for msg in messages:
+            try:
+                await self._handle(msg)
+            except Exception as exc:
+                self.logger.warning("Error handling Alpaca message: %s", exc)
 
     async def _handle(self, msg: dict) -> None:
-        t = msg.get("T", "")
-        if t == "t":
-            tick = alpaca_trade_to_tick(msg, self.asset_class)
-            await self.on_tick(tick)
-        elif t == "q":
-            tick = alpaca_quote_to_tick(msg, self.asset_class)
-            await self.on_tick(tick)
-        elif t in ("b", "cb"):
+        kind = msg.get("T", "")
+        if kind == "t":
+            await self.on_tick(alpaca_trade_to_tick(msg, self.asset_class))
+        elif kind == "q":
+            await self.on_tick(alpaca_quote_to_tick(msg, self.asset_class))
+        elif kind == "b":
             bar = alpaca_bar_to_bar(msg, self.asset_class, Timeframe.ONE_MIN)
             await self.on_bar(bar)
+        elif kind == "error":
+            self.logger.error(
+                "Alpaca error %s: %s", msg.get("code"), msg.get("msg", "unknown")
+            )
+
+
+def _as_list(payload) -> list:
+    return payload if isinstance(payload, list) else [payload]

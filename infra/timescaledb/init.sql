@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     UNIQUE (service_name, symbol)
 );
 
--- Continuous aggregate: 1-minute OHLCV from ticks
+-- Continuous aggregate: 1-minute OHLCV from ticks, for direct SQL consumers
 CREATE MATERIALIZED VIEW IF NOT EXISTS ticks_1m
 WITH (timescaledb.continuous) AS
 SELECT
@@ -90,15 +90,14 @@ FROM ticks
 GROUP BY bucket, symbol, asset_class
 WITH NO DATA;
 
--- Seed default subscriptions
-INSERT INTO subscriptions (service_name, symbol, asset_class) VALUES
-    ('datasync', 'AAPL',    'equity'),
-    ('datasync', 'MSFT',    'equity'),
-    ('datasync', 'GOOGL',   'equity'),
-    ('datasync', 'AMZN',    'equity'),
-    ('datasync', 'TSLA',    'equity'),
-    ('datasync', 'SPY',     'equity'),
-    ('datasync', 'BTC/USD', 'crypto'),
-    ('datasync', 'ETH/USD', 'crypto'),
-    ('datasync', 'SOL/USD', 'crypto')
-ON CONFLICT DO NOTHING;
+-- Include rows that have not been materialized yet, and refresh every minute.
+ALTER MATERIALIZED VIEW ticks_1m SET (timescaledb.materialized_only = false);
+
+SELECT add_continuous_aggregate_policy('ticks_1m',
+    start_offset      => INTERVAL '1 hour',
+    end_offset        => INTERVAL '1 minute',
+    schedule_interval => INTERVAL '1 minute',
+    if_not_exists     => TRUE);
+
+-- Symbols in DEFAULT_EQUITY_SYMBOLS and DEFAULT_CRYPTO_SYMBOLS are always
+-- streamed; the subscriptions table holds what services add on top.

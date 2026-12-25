@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Any, Dict
 
 from .models import AssetClass, DataSource, NormalizedBar, NormalizedTick, Timeframe
+from .values import mid_price, optional_decimal, quote_side
 
 
 def alpaca_trade_to_tick(
@@ -32,19 +33,18 @@ def alpaca_quote_to_tick(
     msg: Dict[str, Any], asset_class: AssetClass
 ) -> NormalizedTick:
     """Convert an Alpaca quote message to a NormalizedTick."""
-    bid = Decimal(str(msg["bp"])) if "bp" in msg else None
-    ask = Decimal(str(msg["ap"])) if "ap" in msg else None
-    mid = ((bid + ask) / 2) if bid and ask else (bid or ask or Decimal("0"))
+    bid, bid_size = quote_side(msg.get("bp"), msg.get("bs"))
+    ask, ask_size = quote_side(msg.get("ap"), msg.get("as"))
     return NormalizedTick(
         time=msg.get("t") or datetime.now(timezone.utc),
         symbol=msg["S"],
         asset_class=asset_class,
         source=DataSource.ALPACA,
-        price=mid,
+        price=mid_price(bid, ask),
         bid=bid,
         ask=ask,
-        bid_size=Decimal(str(msg["bs"])) if "bs" in msg else None,
-        ask_size=Decimal(str(msg["as"])) if "as" in msg else None,
+        bid_size=bid_size,
+        ask_size=ask_size,
         exchange=msg.get("ax"),
         conditions=msg.get("c", []),
         extra={},
@@ -67,7 +67,7 @@ def alpaca_bar_to_bar(
         high=Decimal(str(msg["h"])),
         low=Decimal(str(msg["l"])),
         close=Decimal(str(msg["c"])),
-        volume=Decimal(str(msg["v"])) if "v" in msg else None,
+        volume=optional_decimal(msg.get("v")),
         trade_count=msg.get("n"),
-        vwap=Decimal(str(msg["vw"])) if "vw" in msg else None,
+        vwap=optional_decimal(msg.get("vw")),
     )

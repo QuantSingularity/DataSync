@@ -23,7 +23,7 @@ from normalize.src.polygon_adapter import (
     polygon_trade_to_tick,
 )
 
-# ── NormalizedTick ────────────────────────────────────────────────────────────
+# --- NormalizedTick ---
 
 
 def test_tick_creation():
@@ -76,7 +76,7 @@ def test_tick_to_kafka_value():
     assert "price" in val
 
 
-# ── NormalizedBar ─────────────────────────────────────────────────────────────
+# --- NormalizedBar ---
 
 
 def test_bar_creation():
@@ -112,7 +112,7 @@ def test_bar_symbol_uppercased():
     assert bar.symbol == "TSLA"
 
 
-# ── NormalizedAltData ─────────────────────────────────────────────────────────
+# --- NormalizedAltData ---
 
 
 def test_alt_data_sentiment():
@@ -141,7 +141,7 @@ def test_alt_data_onchain():
     assert alt.score is None
 
 
-# ── Alpaca Adapter ────────────────────────────────────────────────────────────
+# --- Alpaca Adapter ---
 
 
 def test_alpaca_trade_adapter():
@@ -219,7 +219,7 @@ def test_alpaca_crypto_tick():
     assert tick.symbol == "BTC/USD"
 
 
-# ── Polygon Adapter ───────────────────────────────────────────────────────────
+# --- Polygon Adapter ---
 
 
 def test_polygon_trade_adapter():

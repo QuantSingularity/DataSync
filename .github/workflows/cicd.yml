@@ -1,58 +1,319 @@
-name: CI
+name: CI/CD
+
+# Pull requests and pushes are checked. Pushes to main and version tags also
+# publish the service images to GitHub Container Registry.
 
 on:
   push:
     branches: [main, develop]
+    tags: ["v*.*.*"]
   pull_request:
     branches: [main, develop]
+  schedule:
+    # Weekly, because new advisories appear without new commits.
+    - cron: "0 3 * * 1"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.11"
+
 jobs:
-  # ============================================================
-  # Code Quality Checks (Python & Prettier)
-  # ============================================================
-  code_quality:
-    name: Code Quality Checks
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Python formatting and lint
+        run: make lint
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: JSON, Markdown and YAML formatting
+        run: npx --yes prettier@3.10.3 --check "**/*.{json,md,yml,yaml}"
+
+  config:
+    name: Config and infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint workflows
+        run: actionlint
+
+      - name: Lint shell scripts
+        run: shellcheck start.sh scripts/*.sh
+
+      - name: Lint Dockerfiles (api)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: api/Dockerfile
+          failure-threshold: warning
+
+      - name: Lint Dockerfiles (ingest)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: ingest/Dockerfile
+          failure-threshold: warning
+
+      - name: Lint Dockerfiles (alt-data)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: alt_data/Dockerfile
+          failure-threshold: warning
+
+      - name: Validate Compose file
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+
+      - name: Validate Prometheus config
+        run: >-
+          docker compose run --rm --no-deps --entrypoint promtool prometheus
+          check config /etc/prometheus/prometheus.yml
+
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The secret scan covers the whole history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Dependency vulnerabilities
+        run: pip-audit -r requirements.txt
+
+      - name: Static analysis
+        # Medium severity and confidence or higher.
+        run: >-
+          bandit -q -ll -ii -r api alt_data common ingest kafka_producer
+          normalize store
+
+      - name: Committed secrets
+        run: >-
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1
+          git /repo --redact --no-banner
+
+  codeql:
+    name: CodeQL
+    # Code scanning is free for public repositories only.
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: python
+
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+
+  test:
+    name: Tests (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Compose runs 15; 16 checks that an upgrade stays possible.
+        postgres: [15, 16]
+
+    services:
+      timescaledb:
+        image: timescale/timescaledb:latest-pg${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: datasync
+          POSTGRES_PASSWORD: datasync_secret
+          POSTGRES_DB: datasync
+        ports:
+          - 5432:5432
+        # Over TCP, so the temporary server used during init does not count.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U datasync -d datasync"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+
+    env:
+      TEST_DATABASE_URL: postgresql://datasync:datasync_secret@localhost:5432/datasync
+      TEST_REDIS_URL: redis://localhost:6379/0
+      # Fail instead of skipping if the services cannot be reached.
+      REQUIRE_INTEGRATION: "1"
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
-      - name: Install Python formatters
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Apply database schema twice
+        # The second run checks that upgrading an existing database works.
+        env:
+          PGPASSWORD: datasync_secret
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install autoflake black==25.11.0
+          for _ in 1 2; do
+            psql -h localhost -U datasync -d datasync -v ON_ERROR_STOP=1 \
+              -f infra/timescaledb/init.sql
+          done
 
-      - name: Check Python Code Quality
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "=== Running autoflake check ==="
-          autoflake --remove-all-unused-imports --remove-unused-variables --recursive --check .
-          echo "=== Running black check ==="
-          black . --check
+      - name: Run tests with coverage
+        run: >-
+          pytest -v --tb=short --junitxml=junit.xml --cov=api --cov=alt_data
+          --cov=common --cov=ingest --cov=kafka_producer --cov=normalize
+          --cov=store --cov-report=term --cov-report=xml --cov-fail-under=80
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          node-version: "20"
+          name: test-reports-pg${{ matrix.postgres }}
+          path: |
+            junit.xml
+            coverage.xml
+          if-no-files-found: ignore
 
-      - name: Install Global Formatters
-        run: npm install -g prettier prettier-plugin-solidity
+  images:
+    name: Image build and scan (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            dockerfile: api/Dockerfile
+          - name: ingest
+            dockerfile: ingest/Dockerfile
+          - name: alt-data
+            dockerfile: alt_data/Dockerfile
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run Global Prettier Check
-        shell: bash
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          load: true
+          tags: datasync-${{ matrix.name }}:ci
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+      - name: Scan image for fixable critical vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: datasync-${{ matrix.name }}:ci
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+
+  smoke:
+    name: Full stack smoke test
+    needs: [lint, config, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the stack with mock feeds
         run: |
-          set -euo pipefail
-          NODE_GLOBAL=$(npm root -g)
-          echo "=== Running Prettier check ==="
-          prettier --plugin="$NODE_GLOBAL/prettier-plugin-solidity/dist/index.js" \
-            --check "**/*.{js,jsx,ts,tsx,json,html,css,md,yml,yaml}"
+          cp .env.example .env
+          docker compose up -d --build
+
+      - name: Check it end to end
+        env:
+          # Also check that the services stop cleanly.
+          SMOKE_STOP: "1"
+        run: bash scripts/smoke_test.sh
+
+      - name: Show container logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail=200
+
+      - name: Remove the stack
+        if: always()
+        run: docker compose down -v
+
+  ci-passed:
+    # Single check to require in branch protection.
+    name: CI passed
+    if: always()
+    needs: [lint, config, security, codeql, test, images, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if any job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

@@ -1,20 +1,11 @@
-# DataSync - shared dependencies for all services
-fastapi==0.111.0
-uvicorn[standard]==0.29.0
-pydantic==2.7.1
-pydantic-settings==2.2.1
-asyncpg==0.29.0
-redis[asyncio]==5.0.4
-aiokafka==0.10.0
-httpx==0.27.0
-websockets==12.0
-pyyaml==6.0.1
-python-dotenv==1.0.1
-prometheus-fastapi-instrumentator==6.1.0
-prometheus-client==0.20.0
-
-# Testing
-pytest==8.2.0
-pytest-asyncio==0.23.6
-anyio==4.3.0
-aiohttp==3.9.5
+# DataSync - runtime dependencies for all services
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+pydantic==2.14.4
+asyncpg==0.32.0
+redis==8.2.1
+aiokafka==0.15.0
+httpx==0.29.0
+websockets==17.4
+prometheus-fastapi-instrumentator==8.1.1
+prometheus-client==0.27.0

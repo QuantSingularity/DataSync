@@ -1,46 +1,122 @@
 # DataSync
 
-## Market Data Layer
+**Unified market data layer for equities and crypto.**
 
-Unified real-time and historical market data service for equities, crypto, and options.
-Streams normalized tick events to Kafka, stores OHLCV bars in TimescaleDB,
-and exposes a REST API with Redis caching.
+DataSync streams real-time and historical market data, publishes normalized
+events to Kafka, stores ticks and OHLCV bars in TimescaleDB, and serves them
+through a REST API with Redis caching. It runs out of the box with mock data, so
+no API keys are needed to try it.
+
+| Capability       | Details                                                      |
+| ---------------- | ------------------------------------------------------------ |
+| Market data      | Trades, quotes and bars from Alpaca, Polygon or a mock feed  |
+| Alternative data | News sentiment, social volume and crypto market figures      |
+| Streaming        | Kafka topics for events, Redis Streams per symbol            |
+| Storage          | TimescaleDB hypertables, with coarser bars rolled up on read |
+| Access           | REST API with optional API key authentication                |
+| Operations       | Prometheus metrics, Docker Compose, CI/CD on GitHub Actions  |
+
+## Contents
+
+- [Architecture](#architecture)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [Security](#security)
+- [API Reference](#api-reference)
+- [Streaming](#streaming)
+- [Data Sources](#data-sources)
+- [Storage](#storage)
+- [Monitoring](#monitoring)
+- [Development](#development)
+- [CI/CD](#cicd)
+- [Integrating With Other Services](#integrating-with-other-services)
+- [License](#license)
 
 ---
 
 ## Architecture
 
-```
-  Alpaca WebSocket ---+
-                      |---> Normalize ---> Kafka Producer ---> market.ticks.equities
-  Polygon WebSocket --+                                    ---> market.ticks.crypto
-                      |                                    ---> market.ticks.options
-  Mock Feed ----------+
-                      |
-                      +--> TimescaleDB (ticks, bars, alt_data)
-                      |
-                      +--> Redis (latest price cache, bar series cache)
+```mermaid
+flowchart TB
+    subgraph sources["Data sources"]
+        market["<b>Market feeds</b><br/>Alpaca, Polygon, Mock"]
+        altsrc["<b>Alternative data</b><br/>NewsAPI, CoinGecko, social mock"]
+    end
 
-  NewsAPI ------+
-  Social Mock --+--> Alt-data Pipeline --> Kafka (datasync.alt-data) --> TimescaleDB
-  CoinGecko ----+
+    subgraph services["Ingestion services"]
+        ingest["<b>Ingest service</b><br/>normalize and queue"]
+        alt["<b>Alt-data pipeline</b><br/>fetch and score"]
+    end
 
-  TimescaleDB + Redis <---- REST API (FastAPI :8000)
+    subgraph platform["Storage and streaming"]
+        redis[("<b>Redis</b><br/>cache, streams")]
+        tsdb[("<b>TimescaleDB</b><br/>history")]
+        kafka[["<b>Kafka</b><br/>event topics"]]
+    end
+
+    api["<b>REST API</b><br/>port 8000"]
+    clients(["API clients"])
+    consumers(["Stream consumers"])
+
+    market --> ingest
+    altsrc --> alt
+
+    ingest --> redis
+    ingest --> tsdb
+    ingest --> kafka
+    alt --> tsdb
+    alt --> kafka
+
+    redis <--> api
+    tsdb <--> api
+    api <--> clients
+    kafka --> consumers
 ```
+
+### Components
+
+| Component         | Role                                                      | Code                |
+| ----------------- | --------------------------------------------------------- | ------------------- |
+| Ingest service    | Connects to market feeds, normalizes and stores events    | `ingest/`           |
+| Alt-data pipeline | Fetches news, social and market figures on a schedule     | `alt_data/`         |
+| REST API          | Serves prices, bars, ticks, alternative data              | `api/`              |
+| TimescaleDB       | Keeps ticks, bars, alternative data and subscriptions     | `store/`, `infra/`  |
+| Redis             | Caches API responses and holds recent ticks per symbol    | `store/`            |
+| Kafka             | Delivers normalized events to downstream services         | `kafka_producer/`   |
+| Prometheus        | Collects metrics from the API and both ingestion services | `infra/prometheus/` |
+
+The ingest service also reads active subscriptions from TimescaleDB to decide
+which symbols to stream.
+
+### Reliability
+
+| Situation                   | Behaviour                                                            |
+| --------------------------- | -------------------------------------------------------------------- |
+| One destination is slow     | Each has its own queue, so the feeds and other destinations carry on |
+| A queue fills up            | The oldest entries are dropped and counted                           |
+| A batch has an invalid row  | Only that row is dropped, the rest are written                       |
+| A database statement stalls | It times out after 30 seconds and is retried                         |
+| A feed disconnects          | It reconnects with backoff and reloads missed minute bars over REST  |
+| Kafka cannot deliver        | The failure is logged and counted, not resent                        |
+| The service shuts down      | Each queue gets a few seconds to drain                               |
+
+Queues are held in memory: anything still queued is lost if the process is
+killed. Ticks sent while a feed is disconnected are not recovered.
 
 ---
 
 ## Quick Start
 
+Requires Docker with Compose.
+
 ```bash
-git clone https://github.com/quantsingularity/DataSync.git
+git clone https://github.com/QuantSingularity/DataSync.git
 cd DataSync
-cp .env.example .env
-# Leave USE_MOCK_FEEDS=true for development (no real API keys needed)
+cp .env.example .env    # USE_MOCK_FEEDS=true needs no API keys
 make up
 ```
 
-| Service            | URL                        |
+| Service            | Address                    |
 | ------------------ | -------------------------- |
 | API docs (Swagger) | http://localhost:8000/docs |
 | Prometheus         | http://localhost:9090      |
@@ -48,93 +124,199 @@ make up
 | Kafka              | localhost:9092             |
 | Redis              | localhost:6379             |
 
+In mock mode, `MOCK_HISTORY_DAYS` of daily bars are generated at startup, then
+live ticks and minute bars follow.
+
+| Command       | What it does                          |
+| ------------- | ------------------------------------- |
+| `make up`     | Builds and starts the full stack      |
+| `make ps`     | Shows container status                |
+| `make logs`   | Follows the logs of all services      |
+| `make smoke`  | Checks a running stack end to end     |
+| `make down`   | Stops the containers                  |
+| `make down-v` | Stops the containers and deletes data |
+
+---
+
+## Configuration
+
+Settings live in `.env`. The values below are those in `.env.example`.
+
+### Feeds and symbols
+
+| Variable                    | Default                             | Purpose                               |
+| --------------------------- | ----------------------------------- | ------------------------------------- |
+| `USE_MOCK_FEEDS`            | `true`                              | Generate data instead of calling APIs |
+| `MOCK_FEED_INTERVAL_MS`     | `500`                               | Delay between mock ticks              |
+| `MOCK_HISTORY_DAYS`         | `90`                                | Days of mock daily history            |
+| `EQUITY_FEED_PROVIDER`      | `auto`                              | `alpaca`, `polygon` or `auto`         |
+| `DEFAULT_EQUITY_SYMBOLS`    | `AAPL,MSFT,GOOGL,AMZN,TSLA,SPY,QQQ` | Equities always streamed              |
+| `DEFAULT_CRYPTO_SYMBOLS`    | `BTC/USD,ETH/USD,SOL/USD`           | Crypto pairs always streamed          |
+| `SUBSCRIPTION_POLL_SECONDS` | `15`                                | How often subscriptions are checked   |
+| `HISTORICAL_LOOKBACK_DAYS`  | `365`                               | Daily history loaded in live mode     |
+
+### Provider credentials
+
+| Variable                           | Default | Purpose                                     |
+| ---------------------------------- | ------- | ------------------------------------------- |
+| `ALPACA_API_KEY`                   | empty   | Alpaca key (free at alpaca.markets)         |
+| `ALPACA_SECRET_KEY`                | empty   | Alpaca secret                               |
+| `ALPACA_FEED`                      | `iex`   | `iex` (free) or `sip` (paid)                |
+| `POLYGON_API_KEY`                  | empty   | Polygon key (WebSocket needs a paid plan)   |
+| `NEWS_API_KEY`                     | empty   | NewsAPI key (the free plan has a daily cap) |
+| `NEWS_FETCH_INTERVAL_MINUTES`      | `120`   | How often news is fetched                   |
+| `COINGECKO_FETCH_INTERVAL_MINUTES` | `5`     | How often crypto market figures are fetched |
+
+### Infrastructure and application
+
+| Variable                  | Default           | Purpose                                 |
+| ------------------------- | ----------------- | --------------------------------------- |
+| `POSTGRES_USER`           | `datasync`        | Database user                           |
+| `POSTGRES_PASSWORD`       | `datasync_secret` | Database password                       |
+| `POSTGRES_DB`             | `datasync`        | Database name                           |
+| `REDIS_PASSWORD`          | `datasync_redis`  | Redis password                          |
+| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092`     | Kafka brokers                           |
+| `CACHE_TTL_SECONDS`       | `60`              | Cache for prices and bars without `to`  |
+| `BARS_CACHE_TTL_SECONDS`  | `300`             | Cache for bar requests with `to`        |
+| `BIND_ADDRESS`            | `127.0.0.1`       | Address the ports are published on      |
+| `API_KEY`                 | empty             | Required API key, when set              |
+| `CORS_ALLOW_ORIGINS`      | empty             | Browser origins allowed to call the API |
+| `LOG_LEVEL`               | `INFO`            | Logging level                           |
+
+Passwords are placed inside connection URLs, so avoid the characters
+`@ : / ? #`.
+
+---
+
+## Security
+
+Every published port listens on `127.0.0.1` by default. Before exposing the
+stack:
+
+| Step | Action                                         | Notes                                             |
+| ---- | ---------------------------------------------- | ------------------------------------------------- |
+| 1    | Set `API_KEY`                                  | Send it in the `X-API-Key` header                 |
+| 2    | Change `POSTGRES_PASSWORD`, `REDIS_PASSWORD`   | PostgreSQL reads its password only on first start |
+| 3    | Set `BIND_ADDRESS` and put TLS in front of API | The stack does not terminate TLS                  |
+| 4    | Keep Kafka and Prometheus private              | Neither has authentication in this setup          |
+
+`/health`, `/metrics`, `/docs`, `/redoc` and `/openapi.json` stay open even when
+`API_KEY` is set.
+
 ---
 
 ## API Reference
 
-### Historical Bars
+| Method   | Endpoint              | Description                       |
+| -------- | --------------------- | --------------------------------- |
+| `GET`    | `/bars/{symbol}`      | Historical OHLCV bars             |
+| `GET`    | `/ticks/{symbol}`     | Raw ticks                         |
+| `GET`    | `/price/{symbol}`     | Latest price, from Redis first    |
+| `GET`    | `/alt-data/{symbol}`  | Alternative data                  |
+| `GET`    | `/symbols`            | All symbols that have stored data |
+| `POST`   | `/subscriptions`      | Register interest in a symbol     |
+| `GET`    | `/subscriptions`      | List subscriptions                |
+| `DELETE` | `/subscriptions/{id}` | Deactivate a subscription         |
+| `GET`    | `/health`             | Database and cache status         |
+| `GET`    | `/metrics`            | Prometheus metrics                |
 
-```
-GET /bars/{symbol}?timeframe=1d&from=2024-01-01&to=2024-01-31&limit=500
-```
-
-| Parameter | Default     | Options             |
-| --------- | ----------- | ------------------- |
-| timeframe | 1d          | 1m, 5m, 15m, 1h, 1d |
-| from      | 30 days ago | ISO8601 datetime    |
-| to        | now         | ISO8601 datetime    |
-| limit     | 500         | max 5000            |
-
-Response is Redis-cached. TTL set via `BARS_CACHE_TTL_SECONDS` (default 300s).
+Crypto symbols contain a slash. Both `/price/BTC/USD` and `/price/BTC%2FUSD`
+work.
 
 ```bash
-curl "http://localhost:8000/bars/AAPL?timeframe=1d&from=2024-01-01"
+curl "http://localhost:8000/price/AAPL"
+curl "http://localhost:8000/bars/AAPL?timeframe=1d"
 curl "http://localhost:8000/bars/BTC%2FUSD?timeframe=1h"
 ```
 
-### Raw Ticks
+### Historical bars
 
 ```
-GET /ticks/{symbol}?from=&to=&limit=1000
+GET /bars/{symbol}?timeframe=1d&from=2024-01-01T00:00:00Z&to=2024-01-31T00:00:00Z&limit=500
 ```
 
-Returns raw tick data from TimescaleDB (up to 10,000 per request).
+| Parameter   | Default     | Accepted values                     |
+| ----------- | ----------- | ----------------------------------- |
+| `timeframe` | `1d`        | `1m` `5m` `15m` `1h` `4h` `1d` `1w` |
+| `from`      | 30 days ago | ISO8601 datetime (UTC if no offset) |
+| `to`        | now         | ISO8601 datetime (UTC if no offset) |
+| `limit`     | `500`       | 1 to 5000                           |
 
-### Latest Price
+In a URL, write a `+00:00` offset as `%2B00:00`, or use `Z`.
 
-```
-GET /price/{symbol}
-```
+The response holds the most recent `limit` bars in the range, oldest first.
 
-Redis-first lookup. Falls back to TimescaleDB latest tick.
+| Topic             | Behaviour                                                             |
+| ----------------- | --------------------------------------------------------------------- |
+| Rolling up        | Missing `5m` to `1d` bars are built from minute bars, `1w` from daily |
+| Current period    | Always rolled up, so `1d` includes today                              |
+| Day boundaries    | Rolled up days and weeks follow UTC and include extended hours        |
+| Today in live     | Minute bars are loaded back to yesterday at startup                   |
+| Today in mock     | Minute bars begin at startup                                          |
+| Mock and real     | Once a symbol has real bars, its mock bars are no longer returned     |
+| Caching with `to` | Up to `BARS_CACHE_TTL_SECONDS` old                                    |
+| Caching otherwise | Up to `CACHE_TTL_SECONDS` old                                         |
 
-### Alternative Data
+### Ticks and latest price
+
+| Endpoint          | Parameters            | Notes                                              |
+| ----------------- | --------------------- | -------------------------------------------------- |
+| `/ticks/{symbol}` | `from`, `to`, `limit` | Last hour by default, `limit` 1000, at most 10,000 |
+| `/price/{symbol}` | none                  | Falls back to the latest stored tick if not cached |
+
+### Alternative data
 
 ```
 GET /alt-data/{symbol}?data_type=news_sentiment&limit=20
 ```
 
-| data_type      | Source                              |
-| -------------- | ----------------------------------- |
-| news_sentiment | NewsAPI (keyword scoring)           |
-| social_volume  | Mock (plug in LunarCrush/Santiment) |
-| onchain        | CoinGecko free tier                 |
+| `data_type`      | Source                                  |
+| ---------------- | --------------------------------------- |
+| `news_sentiment` | NewsAPI, scored by keywords             |
+| `social_volume`  | Mock (replace with a real provider)     |
+| `onchain`        | CoinGecko market cap, volume and supply |
 
-### Subscription Manager
-
-```
-POST /subscriptions      - register a symbol
-GET  /subscriptions      - list all active subscriptions
-DELETE /subscriptions/1  - deactivate subscription
-```
+### Subscriptions
 
 ```bash
-# Register a downstream service's interest in a symbol
 curl -X POST http://localhost:8000/subscriptions \
   -H "Content-Type: application/json" \
   -d '{"service_name": "algo-trader", "symbol": "NVDA", "asset_class": "equity"}'
 ```
 
-### Symbol List
+| Field          | Description                               |
+| -------------- | ----------------------------------------- |
+| `service_name` | Name of the service asking for the symbol |
+| `symbol`       | For example `NVDA` or `BTC/USD`           |
+| `asset_class`  | `equity` or `crypto`                      |
 
-```
-GET /symbols
-```
-
-Returns all symbols currently present in TimescaleDB.
+The ingest service streams the default symbols plus every active subscription.
+When that set changes, it restarts the feeds and backfills history for new
+symbols. The alternative data pipeline uses only the default symbols.
 
 ---
 
-## Kafka Topics
+## Streaming
 
-| Topic                   | Content                       | Partitions |
-| ----------------------- | ----------------------------- | ---------- |
-| `market.ticks.equities` | Equity trades and quotes      | 4          |
-| `market.ticks.crypto`   | Crypto trades and quotes      | 4          |
-| `market.ticks.options`  | Options ticks                 | 2          |
-| `datasync.alt-data`     | News, social, on-chain events | 2          |
+### Kafka topics
 
-### Message schema (NormalizedTick)
+| Topic                   | Content                               | Partitions |
+| ----------------------- | ------------------------------------- | ---------- |
+| `market.ticks.equities` | Equity trades, quotes and bars        | 4          |
+| `market.ticks.crypto`   | Crypto trades, quotes and bars        | 4          |
+| `market.ticks.options`  | Reserved, no options feed yet         | 2          |
+| `datasync.alt-data`     | News, social and market figure events | 2          |
+
+The message key is the symbol (alternative data without one is keyed by its
+type). Bars share the tick topics, so filter on `event_type`.
+
+| `event_type` | Main fields                                           |
+| ------------ | ----------------------------------------------------- |
+| `tick`       | `price`, `size`, `bid`, `ask`                         |
+| `bar`        | `timeframe`, `open`, `high`, `low`, `close`, `volume` |
+| `alt_data`   | `data_type`, `source`, `score`, `volume`, `payload`   |
+
+Example tick:
 
 ```json
 {
@@ -156,175 +338,209 @@ Returns all symbols currently present in TimescaleDB.
 }
 ```
 
-Kafka key is always the symbol (e.g. `AAPL` or `BTC/USD`).
+### Redis keys
+
+| Key pattern                                       | Lifetime                 | Content            |
+| ------------------------------------------------- | ------------------------ | ------------------ |
+| `datasync:price:{SYMBOL}`                         | `CACHE_TTL_SECONDS`      | Latest tick price  |
+| `datasync:bars:{SYMBOL}:{tf}:{from}:{to}:{limit}` | Same as for bar requests | Bar series         |
+| `datasync:subscriptions:{active or all}`          | 60s, cleared on changes  | Subscription lists |
+| `datasync:stream:{SYMBOL}`                        | Last 1000 entries        | Redis Stream       |
 
 ---
 
 ## Data Sources
 
-### Alpaca Markets
+| Source      | Data                                     | Credentials                           |
+| ----------- | ---------------------------------------- | ------------------------------------- |
+| Alpaca      | Equity and crypto trades, quotes, bars   | `ALPACA_API_KEY`, `ALPACA_SECRET_KEY` |
+| Polygon.io  | Equity trades, quotes, minute aggregates | `POLYGON_API_KEY`                     |
+| Mock feed   | Random walk prices and daily history     | None                                  |
+| NewsAPI     | News sentiment for equity symbols        | `NEWS_API_KEY`                        |
+| CoinGecko   | Crypto market cap, volume and supply     | None (rate limited)                   |
+| Social mock | Mention volume and sentiment             | None                                  |
 
-- Equities: trades, quotes, 1-minute bars
-- Crypto: trades, quotes
-- Historical: REST API backfill on startup
-- Free IEX feed available; paid SIP feed for full NBBO
+| Rule                | Detail                                                               |
+| ------------------- | -------------------------------------------------------------------- |
+| One equity provider | Only one streams at a time, so trades are not stored twice           |
+| `auto` provider     | Picks Alpaca unless only a Polygon key is set                        |
+| History             | In live mode it comes from Alpaca, so it needs Alpaca keys           |
+| Invented data       | Mock news and social figures appear only while `USE_MOCK_FEEDS=true` |
 
-Set `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` in `.env`.
+All feeds are converted to the same Pydantic models in
+`normalize/src/models.py`:
 
-### Polygon.io
-
-- Equities: trades, quotes, per-second aggregates
-- Free tier: end-of-day bars only; paid tier: real-time
-
-Set `POLYGON_API_KEY` in `.env`.
-
-### Mock Feed (`USE_MOCK_FEEDS=true`)
-
-- Generates realistic random-walk price data
-- No API keys required
-- Controlled via `MOCK_FEED_INTERVAL_MS`
-
-### Alternative Data Sources
-
-| Source      | Data                              | Auth                  |
-| ----------- | --------------------------------- | --------------------- |
-| NewsAPI     | News sentiment for equity symbols | `NEWS_API_KEY`        |
-| Social mock | Mention volume + sentiment        | No key (pluggable)    |
-| CoinGecko   | On-chain metrics for crypto       | No key (rate limited) |
+| Model               | Produced by                            |
+| ------------------- | -------------------------------------- |
+| `NormalizedTick`    | Alpaca and Polygon adapters, mock feed |
+| `NormalizedBar`     | Alpaca and Polygon adapters, mock feed |
+| `NormalizedAltData` | Alt-data pipeline                      |
 
 ---
 
-## Normalization Schema
+## Storage
 
-All sources emit the same canonical Pydantic models regardless of origin.
+The schema is in `infra/timescaledb/init.sql`.
 
-```python
-from normalize.src.models import NormalizedTick, NormalizedBar, NormalizedAltData
+| Object          | Type                 | Content                                    |
+| --------------- | -------------------- | ------------------------------------------ |
+| `ticks`         | Hypertable           | Trades and quotes                          |
+| `bars`          | Hypertable           | OHLCV bars                                 |
+| `alt_data`      | Hypertable           | Alternative data with a JSON payload       |
+| `subscriptions` | Table                | Symbols requested by downstream services   |
+| `ticks_1m`      | Continuous aggregate | One minute bars from ticks, for direct SQL |
 
-# All adapters produce NormalizedTick with identical fields
-tick = alpaca_trade_to_tick(raw_msg, AssetClass.EQUITY)
-tick = polygon_trade_to_tick(raw_msg)
-# Same schema, different source field
-```
+### Upgrading an existing installation
 
----
-
-## Redis Caching
-
-| Key pattern                               | TTL                             | Content                   |
-| ----------------------------------------- | ------------------------------- | ------------------------- |
-| `datasync:price:{SYMBOL}`                 | `CACHE_TTL_SECONDS` (60s)       | Latest tick price         |
-| `datasync:bars:{SYMBOL}:{tf}:{from}:{to}` | `BARS_CACHE_TTL_SECONDS` (300s) | Bar series                |
-| `datasync:subscriptions`                  | 60s                             | Active subscriptions list |
-| `datasync:stream:{SYMBOL}`                | 1000 entries                    | Redis Stream (real-time)  |
-
----
-
-## Folder Structure
-
-```
-DataSync/
-├── Makefile
-├── docker-compose.yml
-├── .env.example
-├── requirements.txt
-├── pytest.ini
-│
-├── normalize/               - canonical Pydantic models + feed adapters
-│   └── src/
-│       ├── models.py        - NormalizedTick, NormalizedBar, NormalizedAltData
-│       ├── alpaca_adapter.py
-│       └── polygon_adapter.py
-│
-├── kafka-producer/          - async Kafka publisher
-│   └── src/producer.py
-│
-├── store/                   - persistence layer
-│   └── src/
-│       ├── timescale.py     - TimescaleDB reads and writes (asyncpg)
-│       └── cache.py         - Redis caching layer
-│
-├── ingest/                  - WebSocket feed connections
-│   ├── Dockerfile
-│   └── src/
-│       ├── main.py          - service orchestrator
-│       ├── mock_feed.py     - realistic mock feed (no API keys)
-│       ├── alpaca_client.py - Alpaca WebSocket client
-│       ├── polygon_client.py - Polygon WebSocket client
-│       └── historical.py    - Alpaca REST historical backfill
-│
-├── alt-data/                - alternative data pipeline
-│   ├── Dockerfile
-│   └── src/main.py          - NewsAPI, social mock, CoinGecko
-│
-├── api/                     - REST API
-│   ├── Dockerfile
-│   └── src/
-│       ├── main.py          - FastAPI app + all endpoints
-│       └── subscriptions.py - subscription manager
-│
-├── infra/
-│   ├── timescaledb/init.sql - hypertables + continuous aggregates
-│   └── prometheus/prometheus.yml
-│
-└── tests/
-    ├── conftest.py          - fixtures including mock WebSocket server
-    ├── test_normalize.py    - model + adapter unit tests
-    ├── test_ingest.py       - WebSocket integration tests
-    ├── test_api.py          - REST API endpoint tests
-    └── test_alt_data.py     - alt-data pipeline tests
-```
-
----
-
-## Running Tests
+`init.sql` runs only on an empty database volume. It is safe to run again, so
+apply it by hand to pick up schema changes:
 
 ```bash
-make test
-# or:
-pip install -r requirements.txt
-pytest tests/ -v
+docker compose exec -T timescaledb psql -U datasync -d datasync < infra/timescaledb/init.sql
 ```
 
-Test coverage:
-
-- `test_normalize.py` - 16 tests: tick/bar/alt_data models, Alpaca adapter, Polygon adapter
-- `test_ingest.py` - 5 tests: mock equity feed, mock crypto feed, mock bar feed, Alpaca WebSocket integration, Polygon WebSocket integration
-- `test_api.py` - 11 tests: all REST endpoints, validation, symbol casing
-- `test_alt_data.py` - 8 tests: news mock, social mock, sentiment scoring, serialization
+Compose keeps ZooKeeper data in a volume. If the Kafka broker reports a cluster
+id mismatch after upgrading, remove the `kafka_data` volume.
 
 ---
 
-## Connecting to Other Suite Services
+## Monitoring
 
-DataSync feeds the following Nexon (0.1) and downstream services:
+| Service  | Metrics address |
+| -------- | --------------- |
+| API      | `:8000/metrics` |
+| Ingest   | `:9100/metrics` |
+| Alt-data | `:9101/metrics` |
+
+| Metric                                   | Meaning                                  |
+| ---------------------------------------- | ---------------------------------------- |
+| `datasync_ticks_total`                   | Ticks received, by source                |
+| `datasync_bars_total`                    | Bars received, by source                 |
+| `datasync_alt_items_total`               | Alternative data items, by type          |
+| `datasync_sink_errors_total`             | Failed writes in the ingest service      |
+| `datasync_alt_errors_total`              | Failed writes in the alt-data pipeline   |
+| `datasync_dropped_total`                 | Events a destination gave up on          |
+| `datasync_kafka_delivery_failures_total` | Messages queued for Kafka, not delivered |
+
+---
+
+## Development
+
+### Project structure
+
+| Path                  | Contents                                         |
+| --------------------- | ------------------------------------------------ |
+| `common/`             | Configuration and service lifecycle helpers      |
+| `normalize/src/`      | Canonical models and feed adapters               |
+| `ingest/src/`         | Feed clients, supervisor, backfill and mock feed |
+| `alt_data/src/`       | News, social and CoinGecko pipeline              |
+| `kafka_producer/src/` | Async Kafka publisher                            |
+| `store/src/`          | TimescaleDB access, write queues, Redis cache    |
+| `api/src/`            | FastAPI app, API key check, subscriptions        |
+| `infra/`              | Database schema and Prometheus configuration     |
+| `scripts/`            | End to end smoke test                            |
+| `tests/`              | Unit and integration tests                       |
+| `.github/`            | CI/CD workflow and Dependabot                    |
+
+### Tests and lint
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+make lint
+```
+
+| Test type   | Needs                                     | Run with                        |
+| ----------- | ----------------------------------------- | ------------------------------- |
+| Unit        | Nothing                                   | `pytest`                        |
+| Integration | TimescaleDB (with `init.sql`) and Redis   | `pytest` with the two variables |
+| End to end  | The running Compose stack with mock feeds | `make smoke`                    |
+
+Integration tests are skipped unless both variables are set. Use a disposable
+database:
+
+```bash
+export TEST_DATABASE_URL=postgresql://datasync:datasync_secret@localhost:5432/datasync
+export TEST_REDIS_URL=redis://:datasync_redis@localhost:6379/15
+pytest
+```
+
+---
+
+## CI/CD
+
+`.github/workflows/cicd.yml` runs on pull requests, on pushes to `main`,
+`develop` and version tags, and weekly.
+
+| Job         | What it does                                                     |
+| ----------- | ---------------------------------------------------------------- |
+| `lint`      | Black, autoflake, pyflakes, Prettier                             |
+| `config`    | Workflow, shell and Dockerfile linting, Compose and Prometheus   |
+| `security`  | Dependency audit, static analysis (Bandit), committed secrets    |
+| `codeql`    | CodeQL analysis (public repositories only)                       |
+| `test`      | Unit and integration tests on PostgreSQL 15 and 16, 80% coverage |
+| `images`    | Builds the three images and fails on fixable critical CVEs       |
+| `smoke`     | Starts the full stack, including Kafka, and runs the smoke test  |
+| `ci-passed` | Succeeds only if nothing above failed                            |
+
+Require the `CI passed` check in the branch protection rules for `main`.
+
+---
+
+## Integrating With Other Services
+
+DataSync feeds Nexon (0.1) and other downstream services. Register the symbols
+you need over HTTP, then consume events from Kafka:
 
 ```python
-# From Nexon feature-store: subscribe to equity symbols
-import httpx
-
-async def register_with_datasync(symbols: list, service: str):
-    async with httpx.AsyncClient() as c:
-        for sym in symbols:
-            await c.post("http://datasync-api:8000/subscriptions", json={
-                "service_name": service,
-                "symbol":       sym,
-                "asset_class":  "equity",
-            })
-
-# From a trading algorithm: consume Kafka ticks
-from aiokafka import AIOKafkaConsumer
+import asyncio
 import json
 
-consumer = AIOKafkaConsumer(
-    "market.ticks.equities",
-    bootstrap_servers = "kafka:29092",
-    group_id          = "my-algo",
-)
-await consumer.start()
-async for msg in consumer:
-    tick = json.loads(msg.value)
-    print(f"{tick['symbol']} @ {tick['price']}")
+import httpx
+from aiokafka import AIOKafkaConsumer
+
+
+async def register(symbols: list, service: str, api_key: str = ""):
+    headers = {"X-API-Key": api_key} if api_key else {}
+    async with httpx.AsyncClient(headers=headers) as client:
+        for symbol in symbols:
+            response = await client.post(
+                "http://datasync-api:8000/subscriptions",
+                json={
+                    "service_name": service,
+                    "symbol": symbol,
+                    "asset_class": "equity",
+                },
+            )
+            response.raise_for_status()
+
+
+async def consume():
+    consumer = AIOKafkaConsumer(
+        "market.ticks.equities",
+        bootstrap_servers="kafka:29092",
+        group_id="my-algo",
+    )
+    await consumer.start()
+    try:
+        async for message in consumer:
+            event = json.loads(message.value)
+            if event["event_type"] == "tick":
+                print(f"{event['symbol']} @ {event['price']}")
+    finally:
+        await consumer.stop()
+
+
+async def main():
+    await register(["NVDA"], "my-algo")
+    await consume()
+
+
+asyncio.run(main())
 ```
 
 ---
+
+## License
+
+Released under the [MIT License](LICENSE).

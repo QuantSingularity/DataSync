@@ -23,9 +23,10 @@ case "${1:-up}" in
   --logs)   docker compose logs -f ;;
   --test)
     python3 -m venv .venv 2>/dev/null || true
+    # shellcheck source=/dev/null
     . .venv/bin/activate
-    pip install -q -r requirements.txt
-    PYTHONPATH=. pytest tests/ -v --tb=short
+    pip install -q -r requirements-dev.txt
+    pytest -v --tb=short
     ;;
   up|*)
     echo "Starting DataSync with Docker Compose..."
