@@ -37,40 +37,29 @@ no API keys are needed to try it.
 ## Architecture
 
 ```mermaid
-flowchart TB
-    subgraph sources["Data sources"]
-        market["<b>Market feeds</b><br/>Alpaca, Polygon, Mock"]
-        altsrc["<b>Alternative data</b><br/>NewsAPI, CoinGecko, social mock"]
-    end
-
-    subgraph services["Ingestion services"]
-        ingest["<b>Ingest service</b><br/>normalize and queue"]
-        alt["<b>Alt-data pipeline</b><br/>fetch and score"]
-    end
-
-    subgraph platform["Storage and streaming"]
-        redis[("<b>Redis</b><br/>cache, streams")]
-        tsdb[("<b>TimescaleDB</b><br/>history")]
-        kafka[["<b>Kafka</b><br/>event topics"]]
-    end
-
-    api["<b>REST API</b><br/>port 8000"]
+flowchart LR
+    market(["Market feeds<br/>Alpaca, Polygon, Mock"])
+    altsrc(["Alternative data<br/>NewsAPI, CoinGecko,<br/>social mock"])
+    ingest["Ingest service<br/>normalize and queue"]
+    alt["Alt-data pipeline<br/>fetch and score"]
+    redis[("Redis<br/>cache, streams")]
+    tsdb[("TimescaleDB<br/>history")]
+    kafka[["Kafka<br/>event topics"]]
+    api["REST API<br/>port 8000"]
     clients(["API clients"])
     consumers(["Stream consumers"])
 
     market --> ingest
     altsrc --> alt
-
-    ingest --> redis
-    ingest --> tsdb
-    ingest --> kafka
-    alt --> tsdb
-    alt --> kafka
-
+    ingest --> redis & tsdb & kafka
+    alt --> tsdb & kafka
     redis <--> api
     tsdb <--> api
     api <--> clients
     kafka --> consumers
+
+    classDef edge fill:#1f6feb,stroke:#58a6ff,color:#fff
+    class market,altsrc,clients,consumers edge
 ```
 
 ### Components
