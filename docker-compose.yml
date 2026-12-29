@@ -125,12 +125,15 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      # docker-compose.ha.yml raises this to 3.
+      KAFKA_REPLICATION_FACTOR: 1
     entrypoint: ["/bin/sh", "-c"]
     command: |
-      "kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.equities --partitions 4 --replication-factor 1 &&
-       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.crypto --partitions 4 --replication-factor 1 &&
-       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.options --partitions 2 --replication-factor 1 &&
-       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic datasync.alt-data --partitions 2 --replication-factor 1 &&
+      "kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.equities --partitions 4 --replication-factor $$KAFKA_REPLICATION_FACTOR &&
+       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.crypto --partitions 4 --replication-factor $$KAFKA_REPLICATION_FACTOR &&
+       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic market.ticks.options --partitions 2 --replication-factor $$KAFKA_REPLICATION_FACTOR &&
+       kafka-topics --create --if-not-exists --bootstrap-server kafka:29092 --topic datasync.alt-data --partitions 2 --replication-factor $$KAFKA_REPLICATION_FACTOR &&
        echo Topics created"
     networks:
       - datasync-net

@@ -12,10 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [ ! -f .env ]; then
-  cp .env.example .env
-  echo "Created .env from .env.example (USE_MOCK_FEEDS=true - no API keys needed)"
-fi
+./scripts/init_env.sh
 
 case "${1:-up}" in
   --down)   docker compose down ;;

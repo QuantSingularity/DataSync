@@ -99,6 +99,7 @@ jobs:
         run: |
           cp .env.example .env
           docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
 
       - name: Validate Prometheus config
         run: >-
@@ -287,7 +288,7 @@ jobs:
 
       - name: Start the stack with mock feeds
         run: |
-          cp .env.example .env
+          ./scripts/init_env.sh
           docker compose up -d --build
 
       - name: Check it end to end

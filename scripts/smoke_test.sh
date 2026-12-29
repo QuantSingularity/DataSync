@@ -12,6 +12,9 @@ cd "$(dirname "$0")/.."
 API_URL="${API_URL:-http://localhost:8000}"
 PROMETHEUS_URL="${PROMETHEUS_URL:-http://localhost:9090}"
 TIMEOUT="${SMOKE_TIMEOUT_SECONDS:-180}"
+if [ -z "${API_KEY:-}" ] && [ -f .env ]; then
+  API_KEY=$(sed -n 's/^API_KEY=//p' .env | tail -1)
+fi
 AUTH=()
 if [ -n "${API_KEY:-}" ]; then
   AUTH=(-H "X-API-Key: ${API_KEY}")

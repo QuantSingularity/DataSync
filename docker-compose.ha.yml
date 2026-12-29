@@ -1,0 +1,91 @@
+# Three Kafka brokers with three copies of every topic, so that losing one broker
+# loses no data and writes carry on.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+#
+# All brokers still run on one machine, and there is one ZooKeeper.
+
+x-replication: &replication
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+
+x-broker: &broker
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
+  KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+  KAFKA_LOG_RETENTION_HOURS: 168
+  <<: *replication
+
+x-brokers: &brokers
+  KAFKA_BOOTSTRAP_SERVERS: kafka:29092,kafka2:29092,kafka3:29092
+
+x-broker-health: &broker-health
+  test:
+    [
+      "CMD",
+      "kafka-broker-api-versions",
+      "--bootstrap-server",
+      "localhost:29092",
+    ]
+  interval: 15s
+  timeout: 10s
+  retries: 5
+
+volumes:
+  kafka2_data:
+  kafka3_data:
+
+services:
+  kafka:
+    environment: *replication
+
+  kafka2:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: datasync-kafka2
+    depends_on:
+      - zookeeper
+    environment:
+      <<: *broker
+      KAFKA_BROKER_ID: 2
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka2:29092
+    volumes:
+      - kafka2_data:/var/lib/kafka/data
+    networks:
+      - datasync-net
+    healthcheck: *broker-health
+    restart: unless-stopped
+
+  kafka3:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: datasync-kafka3
+    depends_on:
+      - zookeeper
+    environment:
+      <<: *broker
+      KAFKA_BROKER_ID: 3
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka3:29092
+    volumes:
+      - kafka3_data:/var/lib/kafka/data
+    networks:
+      - datasync-net
+    healthcheck: *broker-health
+    restart: unless-stopped
+
+  kafka-init:
+    depends_on:
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+    environment:
+      KAFKA_REPLICATION_FACTOR: 3
+
+  ingest:
+    environment: *brokers
+
+  alt-data:
+    environment: *brokers
