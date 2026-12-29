@@ -10,11 +10,15 @@ Provides:
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
 
 import pytest
 import pytest_asyncio
 import websockets
+
+# Most tests are not about authentication. Set before the API is imported.
+os.environ.setdefault("ALLOW_UNAUTHENTICATED", "true")
 
 # --- Mock Kafka ---
 

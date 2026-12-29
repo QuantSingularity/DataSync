@@ -79,7 +79,10 @@ CORS_ORIGINS = [
 async def lifespan(app: FastAPI):
     logger.info("DataSync API starting...")
     if not security.API_KEY:
-        logger.warning("API_KEY is not set - requests are not authenticated")
+        if security.ALLOW_UNAUTHENTICATED:
+            logger.warning("API_KEY is not set - requests are not authenticated")
+        else:
+            logger.error("API_KEY is not set - data requests will be refused")
     # Don't crash the whole service if the DB is briefly unavailable at boot;
     # /health reports it and the pool is created on the next request.
     try:

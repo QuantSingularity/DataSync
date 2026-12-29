@@ -101,8 +101,13 @@ Requires Docker with Compose.
 ```bash
 git clone https://github.com/QuantSingularity/DataSync.git
 cd DataSync
-cp .env.example .env    # USE_MOCK_FEEDS=true needs no API keys
-make up
+make up    # creates .env with mock feeds and a new API_KEY
+```
+
+Data requests need that key:
+
+```bash
+export API_KEY=$(sed -n 's/^API_KEY=//p' .env)
 ```
 
 | Service            | Address                    |
@@ -168,7 +173,8 @@ Settings live in `.env`. The values below are those in `.env.example`.
 | `CACHE_TTL_SECONDS`       | `60`              | Cache for prices and bars without `to`  |
 | `BARS_CACHE_TTL_SECONDS`  | `300`             | Cache for bar requests with `to`        |
 | `BIND_ADDRESS`            | `127.0.0.1`       | Address the ports are published on      |
-| `API_KEY`                 | empty             | Required API key, when set              |
+| `API_KEY`                 | generated         | Required in `X-API-Key`                 |
+| `ALLOW_UNAUTHENTICATED`   | `false`           | `true` runs without a key when unset    |
 | `CORS_ALLOW_ORIGINS`      | empty             | Browser origins allowed to call the API |
 | `LOG_LEVEL`               | `INFO`            | Logging level                           |
 
@@ -184,13 +190,13 @@ stack:
 
 | Step | Action                                         | Notes                                             |
 | ---- | ---------------------------------------------- | ------------------------------------------------- |
-| 1    | Set `API_KEY`                                  | Send it in the `X-API-Key` header                 |
+| 1    | Keep `API_KEY` set                             | Send it in the `X-API-Key` header                 |
 | 2    | Change `POSTGRES_PASSWORD`, `REDIS_PASSWORD`   | PostgreSQL reads its password only on first start |
 | 3    | Set `BIND_ADDRESS` and put TLS in front of API | The stack does not terminate TLS                  |
 | 4    | Keep Kafka and Prometheus private              | Neither has authentication in this setup          |
 
-`/health`, `/metrics`, `/docs`, `/redoc` and `/openapi.json` stay open even when
-`API_KEY` is set.
+`/health`, `/metrics`, `/docs`, `/redoc` and `/openapi.json` stay open without a
+key. With no `API_KEY` and `ALLOW_UNAUTHENTICATED` off, data routes answer 503.
 
 ---
 
@@ -213,9 +219,9 @@ Crypto symbols contain a slash. Both `/price/BTC/USD` and `/price/BTC%2FUSD`
 work.
 
 ```bash
-curl "http://localhost:8000/price/AAPL"
-curl "http://localhost:8000/bars/AAPL?timeframe=1d"
-curl "http://localhost:8000/bars/BTC%2FUSD?timeframe=1h"
+curl -H "X-API-Key: $API_KEY" "http://localhost:8000/price/AAPL"
+curl -H "X-API-Key: $API_KEY" "http://localhost:8000/bars/AAPL?timeframe=1d"
+curl -H "X-API-Key: $API_KEY" "http://localhost:8000/bars/BTC%2FUSD?timeframe=1h"
 ```
 
 ### Historical bars
@@ -269,6 +275,7 @@ GET /alt-data/{symbol}?data_type=news_sentiment&limit=20
 
 ```bash
 curl -X POST http://localhost:8000/subscriptions \
+  -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"service_name": "algo-trader", "symbol": "NVDA", "asset_class": "equity"}'
 ```
@@ -298,6 +305,20 @@ symbols. The alternative data pipeline uses only the default symbols.
 
 The message key is the symbol (alternative data without one is keyed by its
 type). Bars share the tick topics, so filter on `event_type`.
+
+### Replicated Kafka
+
+The default stack has one broker and one copy of each topic. To survive the loss
+of a broker, run three with three copies:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ha.yml up -d --build
+```
+
+Writes then need two brokers, so one can be down. All three run on one machine
+and share one ZooKeeper, so this does not protect against losing the machine.
+Topics that already exist keep their single copy: on an existing stack, run
+`docker compose down -v` first, which deletes all stored data.
 
 | `event_type` | Main fields                                           |
 | ------------ | ----------------------------------------------------- |
